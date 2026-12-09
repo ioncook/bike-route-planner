@@ -122,69 +122,131 @@ function buildSpatialNameIndex(nameFeatures) {
 function matchStreetNameInMemory(roadCoords, nameEntries) {
     if (!roadCoords || roadCoords.length < 2 || !nameEntries || nameEntries.length === 0) return '';
 
-    const midIdx = Math.floor((roadCoords.length - 1) * 0.5);
-    const mid = roadCoords[midIdx];
-    if (!mid) return '';
-    const midLon = mid[0], midLat = mid[1];
-
-    const tA = roadCoords[Math.max(0, midIdx - 1)];
-    const tB = roadCoords[Math.min(roadCoords.length - 1, midIdx + 1)];
-    const rdx = tB[0] - tA[0];
-    const rdy = (tB[1] - tA[1]) * 1.27;
-    const rlen = Math.hypot(rdx, rdy);
+    const n = roadCoords.length;
+    const sampleIndices = n >= 4
+        ? [Math.floor((n - 1) * 0.25), Math.floor((n - 1) * 0.5), Math.floor((n - 1) * 0.75)]
+        : [Math.floor((n - 1) * 0.5)];
 
     const pad = 0.00065;
-
     let bestScore = Infinity;
     let bestName = '';
 
-    for (const entry of nameEntries) {
-        if (midLon < entry.minLon - pad || midLon > entry.maxLon + pad ||
-            midLat < entry.minLat - pad || midLat > entry.maxLat + pad) {
-            continue;
-        }
+    for (const sIdx of sampleIndices) {
+        const pt = roadCoords[sIdx];
+        if (!pt) continue;
+        const pLon = pt[0], pLat = pt[1];
 
-        const coords = entry.coords;
-        for (let i = 0; i < coords.length - 1; i++) {
-            const a = coords[i];
-            const b = coords[i + 1];
-            const cdx = b[0] - a[0];
-            const cdy = (b[1] - a[1]) * 1.27;
-            const clen = Math.hypot(cdx, cdy);
-            const l2 = cdx * cdx + cdy * cdy;
+        const tA = roadCoords[Math.max(0, sIdx - 1)];
+        const tB = roadCoords[Math.min(n - 1, sIdx + 1)];
+        const rdx = tB[0] - tA[0];
+        const rdy = (tB[1] - tA[1]) * 1.27;
+        const rlen = Math.hypot(rdx, rdy);
 
-            let distMeters;
-            if (l2 === 0) {
-                distMeters = Math.hypot((midLon - a[0]) * 85000, (midLat - a[1]) * 111000);
-            } else {
-                let t = ((midLon - a[0]) * cdx + (midLat - a[1]) * 1.27 * cdy) / l2;
-                t = Math.max(0, Math.min(1, t));
-                const projLon = a[0] + t * (b[0] - a[0]);
-                const projLat = a[1] + t * (b[1] - a[1]);
-                distMeters = Math.hypot((midLon - projLon) * 85000, (midLat - projLat) * 111000);
+        for (const entry of nameEntries) {
+            if (pLon < entry.minLon - pad || pLon > entry.maxLon + pad ||
+                pLat < entry.minLat - pad || pLat > entry.maxLat + pad) {
+                continue;
             }
 
-            if (distMeters > 40) continue;
+            const coords = entry.coords;
+            for (let i = 0; i < coords.length - 1; i++) {
+                const a = coords[i];
+                const b = coords[i + 1];
+                const cdx = b[0] - a[0];
+                const cdy = (b[1] - a[1]) * 1.27;
+                const clen = Math.hypot(cdx, cdy);
+                const l2 = cdx * cdx + cdy * cdy;
 
-            let alignmentPenalty = 0;
-            if (rlen > 0.00002 && clen > 0.00002) {
-                const cosTheta = Math.abs(rdx * cdx + rdy * cdy) / (rlen * clen);
-                if (cosTheta < 0.35) {
-                    alignmentPenalty = 14;
-                } else if (cosTheta > 0.75) {
-                    alignmentPenalty = -5;
+                let distMeters;
+                if (l2 === 0) {
+                    distMeters = Math.hypot((pLon - a[0]) * 85000, (pLat - a[1]) * 111000);
+                } else {
+                    let t = ((pLon - a[0]) * cdx + (pLat - a[1]) * 1.27 * cdy) / l2;
+                    t = Math.max(0, Math.min(1, t));
+                    const projLon = a[0] + t * (b[0] - a[0]);
+                    const projLat = a[1] + t * (b[1] - a[1]);
+                    distMeters = Math.hypot((pLon - projLon) * 85000, (pLat - projLat) * 111000);
                 }
-            }
 
-            const score = distMeters + alignmentPenalty;
-            if (score < bestScore) {
-                bestScore = score;
-                bestName = entry.name;
+                if (distMeters > 18) continue;
+
+                let alignmentPenalty = 0;
+                if (rlen > 0.00002 && clen > 0.00002) {
+                    const cosTheta = Math.abs(rdx * cdx + rdy * cdy) / (rlen * clen);
+                    if (cosTheta < 0.6) continue;
+                    alignmentPenalty = (1 - cosTheta) * 18;
+                }
+
+                const score = distMeters + alignmentPenalty;
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestName = entry.name;
+                }
             }
         }
     }
 
-    return (bestScore < 34) ? bestName : '';
+    return (bestScore < 20) ? bestName : '';
+}
+
+function propagateStreetNames(workerWays, roadNameMap) {
+    if (!workerWays || workerWays.length < 2) return;
+    const epKey = (pt) => `${pt[0].toFixed(5)},${pt[1].toFixed(5)}`;
+    const segDir = (a, b) => {
+        const dx = b[0] - a[0];
+        const dy = (b[1] - a[1]) * 1.27;
+        const len = Math.hypot(dx, dy);
+        return len > 0.00001 ? [dx / len, dy / len] : null;
+    };
+    for (let pass = 0; pass < 2; pass++) {
+        const endpointEntries = new Map();
+        for (const w of workerWays) {
+            const name = roadNameMap.get(w.wayId);
+            if (!name) continue;
+            const c = w.geomCoords;
+            if (!c || c.length < 2) continue;
+            const startDir = segDir(c[0], c[1]);
+            const endDir = segDir(c[c.length - 2], c[c.length - 1]);
+            for (const [k, dir] of [[epKey(c[0]), startDir], [epKey(c[c.length - 1]), endDir]]) {
+                if (!dir) continue;
+                let list = endpointEntries.get(k);
+                if (!list) {
+                    list = [];
+                    endpointEntries.set(k, list);
+                }
+                list.push({ name, dir });
+            }
+        }
+        let changed = false;
+        for (const w of workerWays) {
+            if (roadNameMap.get(w.wayId)) continue;
+            const c = w.geomCoords;
+            if (!c || c.length < 2) continue;
+            const checks = [
+                [epKey(c[0]), segDir(c[0], c[1])],
+                [epKey(c[c.length - 1]), segDir(c[c.length - 2], c[c.length - 1])]
+            ];
+            let bestName = '';
+            let bestCos = 0.8;
+            for (const [k, dir] of checks) {
+                if (!dir) continue;
+                const list = endpointEntries.get(k);
+                if (!list) continue;
+                for (const item of list) {
+                    const cos = Math.abs(dir[0] * item.dir[0] + dir[1] * item.dir[1]);
+                    if (cos > bestCos) {
+                        bestCos = cos;
+                        bestName = item.name;
+                    }
+                }
+            }
+            if (bestName) {
+                roadNameMap.set(w.wayId, bestName);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
 }
 
 function lngLatToTilePixel(lng, lat, zoom) {
@@ -558,18 +620,34 @@ async function computeWaysGrades(ways, zoom = 15) {
         return allProcessedSegments;
 }
 
+const cancelledTileIds = new Set();
+
 self.onmessage = async (e) => {
     const { id, type } = e.data;
     const zoom = 15;
 
+    if (type === 'cancel-grade-tile') {
+        cancelledTileIds.add(id);
+        return;
+    }
+
     if (type === 'build-grade-tile') {
         const { z, x, y } = e.data;
+        const isCancelled = () => {
+            if (cancelledTileIds.has(id)) {
+                cancelledTileIds.delete(id);
+                return true;
+            }
+            return false;
+        };
         try {
+            if (isCancelled()) return;
             const [{ Pbf, VectorTile, geojsonvt, fromGeojsonVt }, resp] = await Promise.all([
                 getGradeMvtDeps(),
                 fetch(`https://tiles.basemaps.cartocdn.com/vectortiles/carto.streets/v1/${z}/${x}/${y}.mvt`)
             ]);
 
+            if (isCancelled()) return;
             if (!resp.ok) {
                 const empty = new ArrayBuffer(0);
                 self.postMessage({ id, type, buffer: empty }, [empty]);
@@ -577,6 +655,7 @@ self.onmessage = async (e) => {
             }
 
             const buf = await resp.arrayBuffer();
+            if (isCancelled()) return;
             const tile = new VectorTile(new Pbf(buf));
             const transLayer = tile.layers.transportation;
             if (!transLayer || transLayer.length === 0) {
@@ -631,7 +710,12 @@ self.onmessage = async (e) => {
                 return;
             }
 
-            const processedWays = await computeWaysGrades(workerWays, zoom);
+            propagateStreetNames(workerWays, roadNameMap);
+            if (isCancelled()) return;
+
+            const demZoom = Math.min(14, Math.max(12, z + 1));
+            const processedWays = await computeWaysGrades(workerWays, demZoom);
+            if (isCancelled()) return;
 
             const features = [];
             let featSeq = 1;

@@ -198,7 +198,6 @@ const map = new maplibregl.Map({
     zoom: initialZoom,
     maxZoom: 20,
     maxPitch: 85,
-    centerClampedToGround: false,
     projection: { type: localStorage.getItem('route_projection') || 'mercator' },
     antialias: false,
     fadeDuration: isNativeCapacitorApp() ? 50 : 0,
@@ -3489,22 +3488,30 @@ function handleLongPress(lngLat, targetMarker = null) {
     }
 }
 
+function clearLongPressTimer() {
+    if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+    }
+}
+
 map.on('touchstart', (e) => {
     if (e.points && e.points.length > 1) return; // Ignore multi-touch
     if (window._isMarkerTouch || isDraggingLine || isDraggingMarker) return;
+    // Ignore Android system edge-gesture zones so back-swipes never trigger a long-press popup
+    const edgeMargin = 32;
+    if (e.point && (e.point.x < edgeMargin || e.point.x > window.innerWidth - edgeMargin)) return;
     touchStartPos = e.point;
+    clearLongPressTimer();
     longPressTimer = setTimeout(() => {
         handleLongPress(e.lngLat);
         longPressTimer = null;
     }, 600);
 });
 
-map.on('touchend', () => {
-    if (longPressTimer) {
-        clearTimeout(longPressTimer);
-        longPressTimer = null;
-    }
-});
+map.on('touchend', clearLongPressTimer);
+map.on('touchcancel', clearLongPressTimer);
+window.addEventListener('touchcancel', clearLongPressTimer, { passive: true });
 
 map.on('touchmove', (e) => {
     if (longPressTimer && touchStartPos) {
@@ -5123,10 +5130,11 @@ function buildFITCourse(coords, elevations, courseName = 'Bike Route') {
 
     for (let i = 0; i < coords.length; i++) {
         const c = coords[i];
-        if (i > 0) {
+        if (i > 0 && !isTransitSegment(i - 1)) {
             const prev = coords[i - 1];
             cumulativeDistMeters += getSegmentDistanceMeters(prev[1], prev[0], c[1], c[0]);
         }
+        if (isTransitPoint(i)) continue;
         const timeSec = baseEpoch + Math.round(cumulativeDistMeters / 6.0); // approx 21.6 km/h
         const eleM = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : 0);
         records.push({
@@ -5261,7 +5269,12 @@ async function parseRouteData(file) {
     if (name.endsWith('.geojson') || name.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
             const json = JSON.parse(text);
-            const coords = [];
+            const segments = [];
+            const isValidPt = c => Array.isArray(c) && !isNaN(c[0]) && !isNaN(c[1]);
+            const pushSeg = arr => {
+                const valid = Array.isArray(arr) ? arr.filter(isValidPt) : [];
+                if (valid.length >= 2) segments.push(valid);
+            };
             const extractCoords = obj => {
                 if (!obj) return;
                 if (obj.type === 'FeatureCollection' && Array.isArray(obj.features)) {
@@ -5269,14 +5282,15 @@ async function parseRouteData(file) {
                 } else if (obj.type === 'Feature' && obj.geometry) {
                     extractCoords(obj.geometry);
                 } else if (obj.type === 'LineString' && Array.isArray(obj.coordinates)) {
-                    coords.push(...obj.coordinates);
+                    pushSeg(obj.coordinates);
                 } else if (obj.type === 'MultiLineString' && Array.isArray(obj.coordinates)) {
-                    obj.coordinates.forEach(ls => coords.push(...ls));
+                    obj.coordinates.forEach(pushSeg);
                 }
             };
             extractCoords(json);
-            const valid = coords.filter(c => Array.isArray(c) && !isNaN(c[0]) && !isNaN(c[1]));
-            if (valid.length >= 2) return { type: 'track', coords: valid };
+            if (segments.length >= 1) {
+                return { type: 'track', coords: segments.flat(), segments };
+            }
         } catch (_) {
             // If JSON parsing fails, fall through to XML/FIT/etc
         }
@@ -5295,54 +5309,67 @@ async function parseRouteData(file) {
     }
 
     // TCX Format
-    const trackpoints = [...xml.querySelectorAll('Trackpoint')];
-    if (trackpoints.length > 0) {
-        const coords = [];
-        trackpoints.forEach(tp => {
+    const tracks = [...xml.querySelectorAll('Track')];
+    const allTrackpoints = [...xml.querySelectorAll('Trackpoint')];
+    if (allTrackpoints.length > 0) {
+        const parseTrackpoints = pts => pts.map(tp => {
             const latEl = tp.querySelector('LatitudeDegrees');
             const lonEl = tp.querySelector('LongitudeDegrees');
             const altEl = tp.querySelector('AltitudeMeters');
-            if (latEl && lonEl) {
-                const lat = parseFloat(latEl.textContent.trim());
-                const lon = parseFloat(lonEl.textContent.trim());
-                const ele = altEl ? parseFloat(altEl.textContent.trim()) : null;
-                if (!isNaN(lat) && !isNaN(lon)) {
-                    coords.push(ele != null && !isNaN(ele) ? [lon, lat, ele] : [lon, lat]);
-                }
-            }
-        });
-        if (coords.length >= 2) return { type: 'track', coords };
+            if (!latEl || !lonEl) return null;
+            const lat = parseFloat(latEl.textContent.trim());
+            const lon = parseFloat(lonEl.textContent.trim());
+            const ele = altEl ? parseFloat(altEl.textContent.trim()) : null;
+            if (isNaN(lat) || isNaN(lon)) return null;
+            return ele != null && !isNaN(ele) ? [lon, lat, ele] : [lon, lat];
+        }).filter(Boolean);
+
+        const segments = (tracks.length > 0
+            ? tracks.map(t => parseTrackpoints([...t.querySelectorAll('Trackpoint')]))
+            : [parseTrackpoints(allTrackpoints)]
+        ).filter(s => s.length >= 2);
+        if (segments.length >= 1) {
+            return { type: 'track', coords: segments.flat(), segments };
+        }
     }
 
     // KML Format
     const coordNodes = [...xml.querySelectorAll('coordinates')];
     if (coordNodes.length > 0) {
-        const coords = [];
-        coordNodes.forEach(node => {
-            const raw = node.textContent.trim().split(/\s+/);
-            raw.forEach(tuple => {
+        const segments = coordNodes.map(node => {
+            const seg = [];
+            node.textContent.trim().split(/\s+/).forEach(tuple => {
                 const parts = tuple.split(',').map(p => parseFloat(p.trim()));
                 if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-                    coords.push(parts.length >= 3 && !isNaN(parts[2]) ? [parts[0], parts[1], parts[2]] : [parts[0], parts[1]]);
+                    seg.push(parts.length >= 3 && !isNaN(parts[2]) ? [parts[0], parts[1], parts[2]] : [parts[0], parts[1]]);
                 }
             });
-        });
-        if (coords.length >= 2) return { type: 'track', coords };
+            return seg;
+        }).filter(s => s.length >= 2);
+        if (segments.length >= 1) {
+            return { type: 'track', coords: segments.flat(), segments };
+        }
     }
 
-    // GPX Tracks
-    const trkpts = [...xml.querySelectorAll('trkpt')];
-    if (trkpts.length > 0) {
-        const coords = trkpts
-            .map(pt => {
-                const lon = parseFloat(pt.getAttribute('lon'));
-                const lat = parseFloat(pt.getAttribute('lat'));
-                const eleEl = pt.querySelector('ele');
-                const ele = eleEl ? parseFloat(eleEl.textContent) : null;
-                return (ele != null && !isNaN(ele)) ? [lon, lat, ele] : [lon, lat];
-            })
-            .filter(c => !isNaN(c[0]) && !isNaN(c[1]));
-        if (coords.length >= 2) return { type: 'track', coords };
+    // GPX Tracks (preserve <trkseg> boundaries so transit gaps remain gaps)
+    const parseTrkpts = pts => pts.map(pt => {
+        const lon = parseFloat(pt.getAttribute('lon'));
+        const lat = parseFloat(pt.getAttribute('lat'));
+        const eleEl = pt.querySelector('ele');
+        const ele = eleEl ? parseFloat(eleEl.textContent) : null;
+        return (ele != null && !isNaN(ele)) ? [lon, lat, ele] : [lon, lat];
+    }).filter(c => !isNaN(c[0]) && !isNaN(c[1]));
+
+    const trksegs = [...xml.querySelectorAll('trkseg')];
+    const allTrkpts = [...xml.querySelectorAll('trkpt')];
+    if (allTrkpts.length > 0) {
+        const segments = (trksegs.length > 0
+            ? trksegs.map(seg => parseTrkpts([...seg.querySelectorAll('trkpt')]))
+            : [parseTrkpts(allTrkpts)]
+        ).filter(s => s.length >= 2);
+        if (segments.length >= 1) {
+            return { type: 'track', coords: segments.flat(), segments };
+        }
     }
 
     // GPX Route / Waypoints
@@ -5377,11 +5404,28 @@ async function importRouteFile(file) {
 
         if (result.type === 'track') {
             const coords = result.coords;
-            createMarker({ lng: coords[0][0], lat: coords[0][1] });
-            createMarker({ lng: coords[coords.length - 1][0], lat: coords[coords.length - 1][1] });
+            if (result.segments && result.segments.length > 1) {
+                const modes = [];
+                const paths = [];
+                result.segments.forEach((segCoords, idx) => {
+                    if (idx > 0) {
+                        modes.push('transit');
+                        paths.push(null);
+                    }
+                    createMarker({ lng: segCoords[0][0], lat: segCoords[0][1] });
+                    createMarker({ lng: segCoords[segCoords.length - 1][0], lat: segCoords[segCoords.length - 1][1] });
+                    modes.push('gpx');
+                    paths.push(segCoords.map(c => [c[0], c[1]]));
+                });
+                segmentModes = modes;
+                segmentGPXPaths = paths;
+            } else {
+                createMarker({ lng: coords[0][0], lat: coords[0][1] });
+                createMarker({ lng: coords[coords.length - 1][0], lat: coords[coords.length - 1][1] });
 
-            segmentModes = ['gpx'];
-            segmentGPXPaths = [coords.map(c => [c[0], c[1]])];
+                segmentModes = ['gpx'];
+                segmentGPXPaths = [coords.map(c => [c[0], c[1]])];
+            }
 
             await updateRoute();
 
@@ -5539,45 +5583,50 @@ async function triggerDownload(blob, filename, mimeType = 'application/octet-str
     showToast(`Downloading ${filename}...`, 'info');
 }
 
-function buildGPX(coords, elevations, name = 'Bike Route') {
-    // If route contains transit segments, split into multiple <trkseg> blocks omitting transit spans
-    const trksegs = [];
+// Split route coordinates into continuous non-transit sections so exported tracks omit transit gaps
+function getNonTransitSections(coords, elevations) {
+    const sections = [];
+    const toPt = (c, i) => ({
+        lon: c[0],
+        lat: c[1],
+        ele: elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : null)
+    });
+
     if (waypointPathIndices && waypointPathIndices.length >= 2 && segmentModes.some(m => m === 'transit')) {
-        let currentSegPts = [];
+        let cur = [];
         for (let segI = 0; segI < waypointPathIndices.length - 1; segI++) {
             const mode = segmentModes[segI] || 'bike';
             const sStart = waypointPathIndices[segI];
             const sEnd = waypointPathIndices[segI + 1];
 
             if (mode === 'transit') {
-                if (currentSegPts.length > 0) {
-                    trksegs.push(currentSegPts);
-                    currentSegPts = [];
+                if (cur.length > 0) {
+                    sections.push(cur);
+                    cur = [];
                 }
             } else {
-                const startPtIdx = (currentSegPts.length > 0) ? sStart + 1 : sStart;
+                const startPtIdx = cur.length > 0 ? sStart + 1 : sStart;
                 for (let i = startPtIdx; i <= sEnd; i++) {
-                    const c = coords[i];
-                    if (!c) continue;
-                    const ele = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : null);
-                    const eleTag = ele != null ? `\n        <ele>${Number(ele).toFixed(1)}</ele>` : '';
-                    currentSegPts.push(`      <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}">${eleTag}\n      </trkpt>`);
+                    if (coords[i]) cur.push(toPt(coords[i], i));
                 }
             }
         }
-        if (currentSegPts.length > 0) {
-            trksegs.push(currentSegPts);
-        }
+        if (cur.length > 0) sections.push(cur);
     } else {
-        const trkpts = coords.map((c, i) => {
-            const ele = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : null);
-            const eleTag = ele != null ? `\n        <ele>${Number(ele).toFixed(1)}</ele>` : '';
-            return `      <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}">${eleTag}\n      </trkpt>`;
-        });
-        trksegs.push(trkpts);
+        sections.push(coords.map(toPt));
     }
+    return sections.filter(s => s.length > 0);
+}
 
-    const trksegXml = trksegs.map(pts => `    <trkseg>\n${pts.join('\n')}\n    </trkseg>`).join('\n');
+function buildGPX(coords, elevations, name = 'Bike Route') {
+    const sections = getNonTransitSections(coords, elevations);
+    const trksegXml = sections.map(pts => {
+        const ptXml = pts.map(p => {
+            const eleTag = p.ele != null ? `\n        <ele>${Number(p.ele).toFixed(1)}</ele>` : '';
+            return `      <trkpt lat="${p.lat.toFixed(6)}" lon="${p.lon.toFixed(6)}">${eleTag}\n      </trkpt>`;
+        }).join('\n');
+        return `    <trkseg>\n${ptXml}\n    </trkseg>`;
+    }).join('\n');
 
     return `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="Bike Route Planner" xmlns="http://www.topografix.com/GPX/1/1">
@@ -5589,27 +5638,30 @@ ${trksegXml}
 }
 
 function buildTCX(coords, elevations, name = 'Bike Route') {
+    const sections = getNonTransitSections(coords, elevations);
     const baseTime = new Date();
     let cumulativeDist = 0;
 
-    const trackpoints = coords.map((c, i) => {
-        if (i > 0 && !isTransitSegment(i - 1)) {
-            const prev = coords[i - 1];
-            cumulativeDist += getSegmentDistanceMeters(prev[1], prev[0], c[1], c[0]);
-        }
-        if (isTransitPoint(i)) return null;
-        const ptTime = new Date(baseTime.getTime() + Math.round((cumulativeDist / 6.0) * 1000)).toISOString();
-        const ele = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : 0);
-        return `          <Trackpoint>
+    const tracksXml = sections.map(pts => {
+        const trackpoints = pts.map((p, i) => {
+            if (i > 0) {
+                const prev = pts[i - 1];
+                cumulativeDist += getSegmentDistanceMeters(prev.lat, prev.lon, p.lat, p.lon);
+            }
+            const ptTime = new Date(baseTime.getTime() + Math.round((cumulativeDist / 6.0) * 1000)).toISOString();
+            const ele = p.ele != null ? p.ele : 0;
+            return `          <Trackpoint>
             <Time>${ptTime}</Time>
             <Position>
-              <LatitudeDegrees>${c[1].toFixed(6)}</LatitudeDegrees>
-              <LongitudeDegrees>${c[0].toFixed(6)}</LongitudeDegrees>
+              <LatitudeDegrees>${p.lat.toFixed(6)}</LatitudeDegrees>
+              <LongitudeDegrees>${p.lon.toFixed(6)}</LongitudeDegrees>
             </Position>
             <AltitudeMeters>${Number(ele).toFixed(1)}</AltitudeMeters>
             <DistanceMeters>${cumulativeDist.toFixed(1)}</DistanceMeters>
           </Trackpoint>`;
-    }).filter(Boolean).join('\n');
+        }).join('\n');
+        return `      <Track>\n${trackpoints}\n      </Track>`;
+    }).join('\n');
 
     return `<?xml version="1.0" encoding="UTF-8"?>
 <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
@@ -5629,19 +5681,30 @@ function buildTCX(coords, elevations, name = 'Bike Route') {
         </EndPosition>
         <Intensity>Active</Intensity>
       </Lap>
-      <Track>
-${trackpoints}
-      </Track>
+${tracksXml}
     </Course>
   </Courses>
 </TrainingCenterDatabase>`;
 }
 
 function buildKML(coords, elevations, name = 'Bike Route') {
-    const coordinatesStr = coords.map((c, i) => {
-        const ele = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : 0);
-        return `${c[0].toFixed(6)},${c[1].toFixed(6)},${Number(ele).toFixed(1)}`;
-    }).join(' ');
+    const sections = getNonTransitSections(coords, elevations);
+    const lineStringsXml = sections.map(pts => {
+        const coordinatesStr = pts.map(p => {
+            const ele = p.ele != null ? p.ele : 0;
+            return `${p.lon.toFixed(6)},${p.lat.toFixed(6)},${Number(ele).toFixed(1)}`;
+        }).join(' ');
+        return `      <LineString>
+        <extrude>1</extrude>
+        <tessellate>1</tessellate>
+        <altitudeMode>clampToGround</altitudeMode>
+        <coordinates>${coordinatesStr}</coordinates>
+      </LineString>`;
+    }).join('\n');
+
+    const geometryXml = sections.length > 1
+        ? `      <MultiGeometry>\n${lineStringsXml}\n      </MultiGeometry>`
+        : lineStringsXml;
 
     return `<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2">
@@ -5649,22 +5712,23 @@ function buildKML(coords, elevations, name = 'Bike Route') {
     <name>${name}</name>
     <Placemark>
       <name>${name}</name>
-      <LineString>
-        <extrude>1</extrude>
-        <tessellate>1</tessellate>
-        <altitudeMode>clampToGround</altitudeMode>
-        <coordinates>${coordinatesStr}</coordinates>
-      </LineString>
+${geometryXml}
     </Placemark>
   </Document>
 </kml>`;
 }
 
 function buildGeoJSON(coords, elevations) {
-    const coordinates3D = coords.map((c, i) => {
-        const ele = elevations?.[i] != null ? elevations[i] : (c[2] != null ? c[2] : 0);
-        return [Number(c[0].toFixed(6)), Number(c[1].toFixed(6)), Number(Number(ele).toFixed(1))];
-    });
+    const sections = getNonTransitSections(coords, elevations);
+    const to3D = pts => pts.map(p => [
+        Number(p.lon.toFixed(6)),
+        Number(p.lat.toFixed(6)),
+        Number(Number(p.ele != null ? p.ele : 0).toFixed(1))
+    ]);
+
+    const geometry = sections.length > 1
+        ? { type: 'MultiLineString', coordinates: sections.map(to3D) }
+        : { type: 'LineString', coordinates: to3D(sections[0] || []) };
 
     const data = {
         type: 'FeatureCollection',
@@ -5675,10 +5739,7 @@ function buildGeoJSON(coords, elevations) {
                     name: 'Bike Route',
                     generator: 'Bike Route Planner'
                 },
-                geometry: {
-                    type: 'LineString',
-                    coordinates: coordinates3D
-                }
+                geometry
             }
         ]
     };
@@ -5715,22 +5776,210 @@ function refreshMarkerPositions() {
     }
 }
 
+function getPitchRampThresholds() {
+    const minEl = document.getElementById('debug-pitch-min');
+    const maxEl = document.getElementById('debug-pitch-max');
+    let minPitch = parseFloat(minEl ? minEl.value : (localStorage.getItem('debug_pitch_min') ?? '2'));
+    let maxPitch = parseFloat(maxEl ? maxEl.value : (localStorage.getItem('debug_pitch_max') ?? '30'));
+    if (isNaN(minPitch) || minPitch < 0) minPitch = 2;
+    if (isNaN(maxPitch) || maxPitch <= minPitch) maxPitch = Math.max(minPitch + 1, 30);
+    return { minPitch, maxPitch };
+}
+
+function getRampedTerrainExaggeration(targetExag) {
+    const pitch = map ? map.getPitch() : 0;
+    const { minPitch, maxPitch } = getPitchRampThresholds();
+    if (pitch <= minPitch) return 0;
+    const t = Math.min(1, Math.max(0, (pitch - minPitch) / (maxPitch - minPitch)));
+    return targetExag * t;
+}
+
+function updateDebugPitchOverlay() {
+    const overlay = document.getElementById('debug-pitch-overlay');
+    const textEl = document.getElementById('debug-pitch-text');
+    if (!overlay || overlay.style.display === 'none' || !map) return;
+    const pitch = map.getPitch();
+    const t = map.getTerrain();
+    const exag = t ? (map.terrain?.exaggeration ?? t.exaggeration ?? 0) : 0;
+    const label = `Pitch: ${pitch.toFixed(1)}° | 3D: ${t ? 'ON' : 'OFF'} | Exag: ${exag.toFixed(2)}`;
+    if (textEl) textEl.textContent = label;
+    else overlay.textContent = label;
+}
+
+(function initDebugPitchToggle() {
+    const isLocalOrApp = (
+        window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1' ||
+        window.location.protocol === 'capacitor:' ||
+        Boolean(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform())
+    );
+    if (!isLocalOrApp) return;
+    const row = document.getElementById('debug-pitch-setting-row');
+    const chk = document.getElementById('debug-pitch-check');
+    const overlay = document.getElementById('debug-pitch-overlay');
+    const minEl = document.getElementById('debug-pitch-min');
+    const maxEl = document.getElementById('debug-pitch-max');
+    if (!row || !chk || !overlay) return;
+    row.style.display = 'flex';
+    const savedMin = localStorage.getItem('debug_pitch_min');
+    const savedMax = localStorage.getItem('debug_pitch_max');
+    if (minEl && savedMin !== null && !isNaN(parseFloat(savedMin))) minEl.value = savedMin;
+    if (maxEl && savedMax !== null && !isNaN(parseFloat(savedMax))) maxEl.value = savedMax;
+    const onThresholdChange = () => {
+        if (minEl) localStorage.setItem('debug_pitch_min', minEl.value);
+        if (maxEl) localStorage.setItem('debug_pitch_max', maxEl.value);
+        sync3DTerrainFromPitch();
+    };
+    minEl?.addEventListener('input', onThresholdChange);
+    minEl?.addEventListener('change', onThresholdChange);
+    maxEl?.addEventListener('input', onThresholdChange);
+    maxEl?.addEventListener('change', onThresholdChange);
+    const enabled = localStorage.getItem('debug_pitch_enabled') === 'true';
+    chk.checked = enabled;
+    overlay.style.display = enabled ? 'flex' : 'none';
+    if (enabled) updateDebugPitchOverlay();
+    chk.addEventListener('change', () => {
+        const on = chk.checked;
+        localStorage.setItem('debug_pitch_enabled', on ? 'true' : 'false');
+        overlay.style.display = on ? 'flex' : 'none';
+        if (on) updateDebugPitchOverlay();
+    });
+    if (map) {
+        map.on('pitch', updateDebugPitchOverlay);
+        map.on('pitchend', updateDebugPitchOverlay);
+        map.on('terrain', updateDebugPitchOverlay);
+    }
+})();
+
+let terrainEaseRaf = null;
+let terrainEaseTarget = 0;
+let terrainWaitingForRender = false;
+let terrainRenderHandler = null;
+
+function cancelTerrainEase() {
+    if (terrainEaseRaf) {
+        cancelAnimationFrame(terrainEaseRaf);
+        terrainEaseRaf = null;
+    }
+    if (terrainRenderHandler && map) {
+        map.off('render', terrainRenderHandler);
+        terrainRenderHandler = null;
+    }
+    terrainWaitingForRender = false;
+}
+
+function syncTerrainTransformAndUpdate() {
+    if (!map || !map.terrain || !map.transform) return;
+    const targets = map._requestedCameraState ? [map.transform, map._requestedCameraState] : [map.transform];
+    const center = map.transform.center;
+    const tileZoom = map.transform.tileZoom;
+    const minElev = typeof map.terrain.getMinTileElevationForLngLatZoom === 'function'
+        ? map.terrain.getMinTileElevationForLngLatZoom(center, tileZoom)
+        : 0;
+    const elev = typeof map.terrain.getElevationForLngLatZoom === 'function'
+        ? map.terrain.getElevationForLngLatZoom(center, tileZoom)
+        : 0;
+    for (const tr of targets) {
+        if (typeof tr.setMinElevationForCurrentTile === 'function') tr.setMinElevationForCurrentTile(minElev);
+        if (typeof tr.setElevation === 'function') tr.setElevation(elev);
+    }
+    if (typeof map._update === 'function') map._update();
+    else map.triggerRepaint();
+}
+
+function startTerrainEaseAfterRender(targetExag, durationMs = 450) {
+    terrainEaseTarget = targetExag;
+    if (terrainWaitingForRender || terrainEaseRaf) return;
+    if (!map || !map.terrain || typeof map.terrain.exaggeration !== 'number') return;
+
+    terrainWaitingForRender = true;
+    let renderedFrames = 0;
+    const waitStart = performance.now();
+    terrainRenderHandler = () => {
+        if (!map || !map.terrain) {
+            cancelTerrainEase();
+            return;
+        }
+        renderedFrames++;
+        const demReady = typeof map.isSourceLoaded === 'function' ? map.isSourceLoaded('terrain-source') : true;
+        // Wait for at least 2 painted frames + DEM ready (or 250ms max) at exaggeration=0 before easing up
+        if (renderedFrames < 2 || (!demReady && (performance.now() - waitStart) < 250)) return;
+        map.off('render', terrainRenderHandler);
+        terrainRenderHandler = null;
+        terrainWaitingForRender = false;
+
+        const startExag = map.terrain.exaggeration;
+        const startTime = performance.now();
+        const step = (now) => {
+            if (!map || !map.terrain) {
+                terrainEaseRaf = null;
+                return;
+            }
+            const p = Math.min(1, (now - startTime) / durationMs);
+            // Smooth ease-in-out cubic (zero initial velocity so land doesn't pop)
+            const eased = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+            const cur = startExag + (terrainEaseTarget - startExag) * eased;
+            map.terrain.exaggeration = cur;
+            if (map.terrain.options) map.terrain.options.exaggeration = cur;
+            syncTerrainTransformAndUpdate();
+            updateDebugPitchOverlay();
+            if (p < 1) {
+                terrainEaseRaf = requestAnimationFrame(step);
+            } else {
+                terrainEaseRaf = null;
+                refreshMarkerPositions();
+            }
+        };
+        terrainEaseRaf = requestAnimationFrame(step);
+    };
+    map.on('render', terrainRenderHandler);
+    map.triggerRepaint();
+}
+
 function sync3DTerrainFromPitch() {
     if (!map.getSource('terrain-source')) return;
     const exInput = document.getElementById('terrain-exaggeration');
     let exVal = parseFloat(exInput ? exInput.value : 1.7);
     if (isNaN(exVal)) exVal = 1.7;
 
-    const shouldEnable = map.getPitch() > 5;
-    const hasTerrain = Boolean(map.getTerrain());
-    if (shouldEnable && !hasTerrain) {
-        map.setTerrain({ source: 'terrain-source', exaggeration: exVal });
-        refreshMarkerPositions();
-        setTimeout(refreshMarkerPositions, 250);
-    } else if (!shouldEnable && hasTerrain) {
+    const pitch = map.getPitch();
+    const { minPitch } = getPitchRampThresholds();
+    const shouldEnable = pitch > minPitch;
+    const curTerrain = map.getTerrain();
+    const hasTerrain = Boolean(curTerrain);
+
+    if (shouldEnable) {
+        const rampedExag = getRampedTerrainExaggeration(exVal);
+        if (!hasTerrain) {
+            cancelTerrainEase();
+            map.setTerrain({ source: 'terrain-source', exaggeration: 0 });
+            startTerrainEaseAfterRender(rampedExag, 450);
+            refreshMarkerPositions();
+            setTimeout(refreshMarkerPositions, 250);
+        } else if (terrainWaitingForRender || terrainEaseRaf) {
+            terrainEaseTarget = rampedExag;
+        } else if (Math.abs((curTerrain.exaggeration ?? 0) - rampedExag) > 0.005) {
+            if (map.terrain && typeof map.terrain.exaggeration === 'number') {
+                map.terrain.exaggeration = rampedExag;
+                if (map.terrain.options) map.terrain.options.exaggeration = rampedExag;
+                syncTerrainTransformAndUpdate();
+            } else {
+                map.setTerrain({ source: 'terrain-source', exaggeration: rampedExag });
+            }
+        }
+    } else if (hasTerrain) {
+        cancelTerrainEase();
+        if (map.transform && typeof map.transform.recalculateZoomAndCenter === 'function' && map.transform.elevation) {
+            map.transform.recalculateZoomAndCenter(null);
+        }
+        if (map._requestedCameraState && typeof map._requestedCameraState.recalculateZoomAndCenter === 'function' && map._requestedCameraState.elevation) {
+            map._requestedCameraState.recalculateZoomAndCenter(null);
+        }
         map.setTerrain(null);
+        if (typeof map._update === 'function') map._update();
         refreshMarkerPositions();
     }
+    updateDebugPitchOverlay();
 }
 
 function applyTerrain() {
@@ -5753,8 +6002,9 @@ function applyTerrain() {
         map.setPaintProperty('hillshade-layer', 'hillshade-exaggeration', 0.5);
     }
 
-    if (map.getPitch() > 5) {
-        map.setTerrain({ source: 'terrain-source', exaggeration: exVal });
+    const { minPitch } = getPitchRampThresholds();
+    if (map.getPitch() > minPitch) {
+        map.setTerrain({ source: 'terrain-source', exaggeration: getRampedTerrainExaggeration(exVal) });
     } else if (map.getTerrain()) {
         map.setTerrain(null);
     }
@@ -7790,6 +8040,31 @@ if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App
     });
 
     window.Capacitor.Plugins.App.addListener('backButton', ({ canGoBack }) => {
+        const settingsMenu = document.getElementById('settings-menu');
+        if (settingsMenu && settingsMenu.classList.contains('show')) {
+            settingsMenu.classList.remove('show');
+            return;
+        }
+        const downloadModal = document.getElementById('download-modal');
+        if (downloadModal && downloadModal.style.display === 'flex') {
+            closeDownloadModal();
+            return;
+        }
+        const keybindingsModal = document.getElementById('keybindings-modal');
+        if (keybindingsModal && keybindingsModal.style.display === 'flex') {
+            keybindingsModal.style.display = 'none';
+            return;
+        }
+        const longSegModal = document.getElementById('long-segment-modal');
+        if (longSegModal && longSegModal.style.display === 'flex') {
+            longSegModal.style.display = 'none';
+            return;
+        }
+        if (typeof currentInfoPopup !== 'undefined' && currentInfoPopup) {
+            currentInfoPopup.remove();
+            currentInfoPopup = null;
+            return;
+        }
         if (typeof undoStack !== 'undefined' && undoStack.length > 0) {
             undo();
             return;

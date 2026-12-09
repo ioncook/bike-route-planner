@@ -1,0 +1,11 @@
+{
+  "appId": "com.bikerouteplanner.app",
+  "appName": "Bike Route Planner",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "Geolocation": {}
+  }
+}

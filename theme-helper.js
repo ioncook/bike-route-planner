@@ -330,8 +330,8 @@
                 border-color: ${outline} !important;
             }
             .mode-btn.active {
-                background: ${primary} !important;
-                color: ${onPrimary} !important;
+                background: ${hexToRgba(primary, 0.18)} !important;
+                color: ${primary} !important;
             }
             .zoom-warning {
                 background: ${surface} !important;

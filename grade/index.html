@@ -5,12 +5,12 @@
     <meta charset="UTF-8">
     <meta name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Grade Map</title>
+    <title>Grade Map - Bike Route Planner</title>
     <link rel="icon" href="../favicon.png">
     <link rel="stylesheet" href="../style.css?v=33">
     <script src="../theme-helper.js"></script>
     <!-- MapLibre CSS -->
-    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@^5.0.0/dist/maplibre-gl.css" />
+    <link rel="stylesheet" href="../vendor/maplibre/maplibre-gl.css">
     <!-- Google Fonts -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
@@ -93,14 +93,7 @@
         .grade-compass-wrap {
             display: flex;
             align-items: center;
-            margin-right: 0;
-        }
-
-        .grade-compass-wrap #reset-orientation-btn {
-            width: 28px;
-            height: 28px;
-            min-width: 28px;
-            padding: 2px;
+            margin-right: 6px;
         }
 
         @media (max-width: 768px) {
@@ -108,12 +101,7 @@
                 display: none;
             }
 
-            #loading-indicator {
-                display: none !important;
-            }
-
             .grade-top-legend {
-                flex: 1 1 auto;
                 min-width: 110px;
                 margin: 0 6px;
             }
@@ -226,25 +214,14 @@
         <main id="map-container">
             <div id="top-bar">
                 <div class="header-brand" style="display: flex; align-items: center; gap: 10px;">
-                    <a href=".." style="display: flex; align-items: center; text-decoration: none; color: inherit;">
+                    <a href="../" title="Return to Route Planner" style="display: flex; align-items: center; text-decoration: none; color: inherit;">
                         <img src="../logo.png" id="logo" alt="Logo">
                         <img src="../favicon.png" id="favicon-mobile" alt="Favicon" style="display: none;">
                     </a>
-                    <a href=".." style="text-decoration: none; color: inherit;">
+                    <a href="../" title="Return to Route Planner" style="text-decoration: none; color: inherit;">
                         <h1 id="app-title">Grade Map</h1>
                     </a>
                 </div>
-
-                <div class="icon-btn-divider" style="height: 20px; opacity: 0.5; margin: 0 4px;"></div>
-
-                <a href=".." class="back-btn" title="Return to Route Planner">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-                        stroke-linecap="round" stroke-linejoin="round">
-                        <line x1="19" y1="12" x2="5" y2="12"></line>
-                        <polyline points="12 19 5 12 12 5"></polyline>
-                    </svg>
-                    <span>Route Planner</span>
-                </a>
 
                 <div id="loading-indicator"
                     style="display:none; align-items:center; gap:7px; color:var(--text-muted); font-size:0.82rem; margin-left: 12px;">
@@ -369,8 +346,8 @@
     </div>
 
     <!-- MapLibre JS -->
-    <script src="https://unpkg.com/maplibre-gl@^5.0.0/dist/maplibre-gl.js"></script>
-    <script src="script.js?v=22"></script>
+    <script src="../vendor/maplibre/maplibre-gl.js"></script>
+    <script src="script.js?v=25"></script>
     <script>
         // Inline settings toggler helper matching style.css logic
         function toggleSettings(e) {

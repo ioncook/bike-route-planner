@@ -107,50 +107,82 @@ window.addEventListener('mouseup', (e) => {
     }
 }, true);
 
-// Setup elevation worker (located in parent folder)
-const elevationWorker = new Worker('../elevation-worker.js?v=' + Date.now());
+// Setup elevation worker pool (located in parent folder)
+const WORKER_POOL_SIZE = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 2));
+const workerVersion = Date.now();
+const elevationWorkers = Array.from({ length: WORKER_POOL_SIZE }, () => new Worker('../elevation-worker.js?v=' + workerVersion));
+let _nextWorkerSlot = 0;
 const _workerCallbacks = new Map();
+const _workerByJobId = new Map();
 let _nextWorkerId = 0;
 
-elevationWorker.onmessage = (e) => {
-    const cb = _workerCallbacks.get(e.data.id);
-    if (cb) {
-        _workerCallbacks.delete(e.data.id);
-        if (e.data.type === 'build-grade-tile') {
-            cb({ buffer: e.data.buffer, error: e.data.error });
-        } else if (e.data.type === 'process-grade-ways') {
-            cb(e.data.processedWays);
-        } else {
-            cb(e.data.elevations);
-        }
-    }
-};
+function pickElevationWorker() {
+    const w = elevationWorkers[_nextWorkerSlot];
+    _nextWorkerSlot = (_nextWorkerSlot + 1) % elevationWorkers.length;
+    return w;
+}
 
-elevationWorker.onerror = (err) => {
-    console.error('Elevation Worker Error in Grade Map:', err);
-};
+elevationWorkers.forEach((w) => {
+    w.onmessage = (e) => {
+        const id = e.data.id;
+        _workerByJobId.delete(id);
+        const cb = _workerCallbacks.get(id);
+        if (cb) {
+            _workerCallbacks.delete(id);
+            if (e.data.type === 'build-grade-tile') {
+                cb({ buffer: e.data.buffer, error: e.data.error });
+            } else if (e.data.type === 'process-grade-ways') {
+                cb(e.data.processedWays);
+            } else {
+                cb(e.data.elevations);
+            }
+        }
+    };
+    w.onerror = (err) => {
+        console.error('Elevation Worker Error in Grade Map:', err);
+    };
+});
 
 function getHighResElevation(coords) {
     return new Promise(resolve => {
         const id = _nextWorkerId++;
+        const w = pickElevationWorker();
         _workerCallbacks.set(id, resolve);
-        elevationWorker.postMessage({ id, coords });
+        w.postMessage({ id, coords });
     });
 }
 
 function getProcessedSegmentsFromWorker(ways) {
     return new Promise(resolve => {
         const id = _nextWorkerId++;
+        const w = pickElevationWorker();
         _workerCallbacks.set(id, resolve);
-        elevationWorker.postMessage({ type: 'process-grade-ways', id, ways });
+        w.postMessage({ type: 'process-grade-ways', id, ways });
     });
 }
 
-function buildGradeTileInWorker(z, x, y) {
+function buildGradeTileInWorker(z, x, y, abortSignal) {
     return new Promise(resolve => {
         const id = _nextWorkerId++;
+        const w = pickElevationWorker();
         _workerCallbacks.set(id, resolve);
-        elevationWorker.postMessage({ type: 'build-grade-tile', id, z, x, y });
+        _workerByJobId.set(id, w);
+        if (abortSignal) {
+            const onAbort = () => {
+                if (_workerCallbacks.has(id)) {
+                    _workerCallbacks.delete(id);
+                    _workerByJobId.delete(id);
+                    w.postMessage({ type: 'cancel-grade-tile', id });
+                    resolve({ buffer: new ArrayBuffer(0), aborted: true });
+                }
+            };
+            if (abortSignal.aborted) {
+                onAbort();
+                return;
+            }
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+        w.postMessage({ type: 'build-grade-tile', id, z, x, y });
     });
 }
 
@@ -170,7 +202,7 @@ function setGradeLoadingState(delta) {
     }
 }
 
-const GRADE_MVT_CACHE_NAME = 'grade-mvt-v1';
+const GRADE_MVT_CACHE_NAME = 'grade-mvt-v4';
 const GRADE_MVT_MAX_TILES = 250;
 
 async function readGradeTileCache(cacheKeyUrl) {
@@ -218,8 +250,8 @@ maplibregl.addProtocol('grade', async (params, abortController) => {
 
     setGradeLoadingState(1);
     try {
-        const result = await buildGradeTileInWorker(z, x, y);
-        if (abortController.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        const result = await buildGradeTileInWorker(z, x, y, abortController.signal);
+        if (abortController.signal.aborted || result?.aborted) throw new DOMException('Aborted', 'AbortError');
         if (!result || result.error || !result.buffer) {
             return { data: new ArrayBuffer(0) };
         }
@@ -263,16 +295,16 @@ function getGradeColor(grade) {
 
     // Color stops: [grade, [r, g, b]]
     const stops = [
-        [0,   [21, 128, 61]],   // Rich deep forest green (#15803d)
+        [0, [21, 128, 61]],   // Rich deep forest green (#15803d)
         [0.8, [22, 163, 74]],   // Solid green (#16a34a)
         [1.2, [101, 163, 13]],  // Green-lime transition (#65a30d)
-        [2,   [163, 230, 53]],  // Lime green (#a3e635)
+        [2, [163, 230, 53]],  // Lime green (#a3e635)
         [3.5, [234, 179, 8]],   // Yellow (#eab308)
-        [5,   [245, 158, 11]],  // Warm yellow / amber (#f59e0b)
-        [7,   [249, 115, 22]],  // Bright orange (#f97316)
-        [9,   [234, 88, 12]],   // Deep orange (#ea580c)
-        [12,  [220, 38, 38]],   // Red (#dc2626)
-        [15,  [153, 27, 27]]    // Deep red (#991b1b)
+        [5, [245, 158, 11]],  // Warm yellow / amber (#f59e0b)
+        [7, [249, 115, 22]],  // Bright orange (#f97316)
+        [9, [234, 88, 12]],   // Deep orange (#ea580c)
+        [12, [220, 38, 38]],   // Red (#dc2626)
+        [15, [153, 27, 27]]    // Deep red (#991b1b)
     ];
 
     if (g <= stops[0][0]) {
@@ -402,16 +434,13 @@ function matchStreetNameInMemory(roadCoords, nameEntries) {
                 distMeters = Math.hypot((midLon - projLon) * 85000, (midLat - projLat) * 111000);
             }
 
-            if (distMeters > 40) continue;
+            if (distMeters > 18) continue;
 
             let alignmentPenalty = 0;
             if (rlen > 0.00002 && clen > 0.00002) {
                 const cosTheta = Math.abs(rdx * cdx + rdy * cdy) / (rlen * clen);
-                if (cosTheta < 0.35) {
-                    alignmentPenalty = 14;
-                } else if (cosTheta > 0.75) {
-                    alignmentPenalty = -5;
-                }
+                if (cosTheta < 0.6) continue;
+                alignmentPenalty = (1 - cosTheta) * 18;
             }
 
             const score = distMeters + alignmentPenalty;
@@ -422,7 +451,34 @@ function matchStreetNameInMemory(roadCoords, nameEntries) {
         }
     }
 
-    return (bestScore < 34) ? bestName : '';
+    return (bestScore < 20) ? bestName : '';
+}
+
+const _reverseGeocodeCache = new Map();
+const _reverseGeocodeInFlight = new Map();
+
+function reverseGeocodeRoadName(lat, lng) {
+    const key = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    if (_reverseGeocodeCache.has(key)) {
+        return Promise.resolve(_reverseGeocodeCache.get(key));
+    }
+    if (_reverseGeocodeInFlight.has(key)) {
+        return _reverseGeocodeInFlight.get(key);
+    }
+    const p = fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=17`)
+        .then(r => r.ok ? r.json() : null)
+        .then(data => {
+            const roadName = data?.address?.road || data?.address?.pedestrian || data?.address?.cycleway || data?.address?.path || '';
+            _reverseGeocodeCache.set(key, roadName);
+            _reverseGeocodeInFlight.delete(key);
+            return roadName;
+        })
+        .catch(() => {
+            _reverseGeocodeInFlight.delete(key);
+            return '';
+        });
+    _reverseGeocodeInFlight.set(key, p);
+    return p;
 }
 
 // Fallback street name finder for hover/click tooltips
@@ -478,6 +534,28 @@ function setupGradeLayers() {
             },
             layout: {
                 visibility: 'none'
+            }
+        });
+    }
+
+    if (!map.getSource('carto-names-source')) {
+        map.addSource('carto-names-source', {
+            type: 'vector',
+            tiles: ['https://tiles.basemaps.cartocdn.com/vectortiles/carto.streets/v1/{z}/{x}/{y}.mvt'],
+            minzoom: 11,
+            maxzoom: 14
+        });
+    }
+
+    if (!map.getLayer('carto-names-hidden')) {
+        map.addLayer({
+            id: 'carto-names-hidden',
+            type: 'line',
+            source: 'carto-names-source',
+            'source-layer': 'transportation_name',
+            paint: {
+                'line-opacity': 0,
+                'line-width': 2
             }
         });
     }
@@ -603,20 +681,16 @@ function setupGradeLayers() {
                         clearTimeout(window._gradeHoverRevTimer);
                         window._gradeHoverRevTimer = setTimeout(() => {
                             if (hoveredSegmentId !== segIdSnapshot && stickySegmentId !== segIdSnapshot) return;
-                            fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=17`)
-                                .then(r => r.ok ? r.json() : null)
-                                .then(data => {
-                                    const roadName = data?.address?.road || data?.address?.pedestrian || data?.address?.cycleway || data?.address?.path || '';
-                                    if (roadName) {
-                                        feature.properties.name = roadName;
-                                        const el = document.getElementById(hoverNameId);
-                                        if (el && (hoveredSegmentId === segIdSnapshot || stickySegmentId === segIdSnapshot)) {
-                                            el.textContent = roadName;
-                                            el.style.display = 'block';
-                                        }
+                            reverseGeocodeRoadName(lat, lng).then(roadName => {
+                                if (roadName) {
+                                    feature.properties.name = roadName;
+                                    const el = document.getElementById(hoverNameId);
+                                    if (el && (hoveredSegmentId === segIdSnapshot || stickySegmentId === segIdSnapshot)) {
+                                        el.textContent = roadName;
+                                        el.style.display = 'block';
                                     }
-                                })
-                                .catch(() => {});
+                                }
+                            });
                         }, 180);
                     }
 
@@ -671,7 +745,7 @@ function setupGradeLayers() {
                             }
                         }
                         const svUrl = `https://www.google.com/maps?layer=c&cbll=${lat},${lng}&cbp=12,${heading},0,0,0`;
-                        
+
                         let streetName = feature.properties.name || '';
                         if (!streetName) {
                             streetName = findStreetName(e.point, geom.coordinates, map.getZoom());
@@ -706,20 +780,16 @@ function setupGradeLayers() {
                             .addTo(map);
 
                         if (!streetName) {
-                            fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=17`)
-                                .then(r => r.ok ? r.json() : null)
-                                .then(data => {
-                                    const roadName = data?.address?.road || data?.address?.pedestrian || data?.address?.cycleway || data?.address?.path || '';
-                                    if (roadName) {
-                                        feature.properties.name = roadName;
-                                        const el = document.getElementById(nameElId);
-                                        if (el) {
-                                            el.textContent = roadName;
-                                            el.style.display = 'block';
-                                        }
+                            reverseGeocodeRoadName(lat, lng).then(roadName => {
+                                if (roadName) {
+                                    feature.properties.name = roadName;
+                                    const el = document.getElementById(nameElId);
+                                    if (el) {
+                                        el.textContent = roadName;
+                                        el.style.display = 'block';
                                     }
-                                })
-                                .catch(() => {});
+                                }
+                            });
                         }
 
                         const el = hoverPopup.getElement();
@@ -842,19 +912,139 @@ document.getElementById('projection').addEventListener('change', (e) => {
 
 
 
-// Terrain & Hillshade switcher (3D terrain automatically activates when pitch > 5 deg)
+// Terrain & Hillshade switcher (matches main map's 2° -> 30° ramp + render-gated 450ms ease-in-out)
+let gradeTerrainEaseRaf = null;
+let gradeTerrainEaseTarget = 0;
+let gradeTerrainWaitingForRender = false;
+let gradeTerrainRenderHandler = null;
+
+function getGradeRampedExaggeration(targetExag) {
+    const pitch = map ? map.getPitch() : 0;
+    const minPitch = parseFloat(localStorage.getItem('debug_pitch_min') ?? '2');
+    const maxPitch = parseFloat(localStorage.getItem('debug_pitch_max') ?? '30');
+    const lo = (!isNaN(minPitch) && minPitch >= 0) ? minPitch : 2;
+    const hi = (!isNaN(maxPitch) && maxPitch > lo) ? maxPitch : Math.max(lo + 1, 30);
+    if (pitch <= lo) return 0;
+    const t = Math.min(1, Math.max(0, (pitch - lo) / (hi - lo)));
+    return targetExag * t;
+}
+
+function cancelGradeTerrainEase() {
+    if (gradeTerrainEaseRaf) {
+        cancelAnimationFrame(gradeTerrainEaseRaf);
+        gradeTerrainEaseRaf = null;
+    }
+    if (gradeTerrainRenderHandler && map) {
+        map.off('render', gradeTerrainRenderHandler);
+        gradeTerrainRenderHandler = null;
+    }
+    gradeTerrainWaitingForRender = false;
+}
+
+function syncGradeTerrainTransformAndUpdate() {
+    if (!map || !map.terrain || !map.transform) return;
+    const targets = map._requestedCameraState ? [map.transform, map._requestedCameraState] : [map.transform];
+    const center = map.transform.center;
+    const tileZoom = map.transform.tileZoom;
+    const minElev = typeof map.terrain.getMinTileElevationForLngLatZoom === 'function'
+        ? map.terrain.getMinTileElevationForLngLatZoom(center, tileZoom)
+        : 0;
+    const elev = typeof map.terrain.getElevationForLngLatZoom === 'function'
+        ? map.terrain.getElevationForLngLatZoom(center, tileZoom)
+        : 0;
+    for (const tr of targets) {
+        if (typeof tr.setMinElevationForCurrentTile === 'function') tr.setMinElevationForCurrentTile(minElev);
+        if (typeof tr.setElevation === 'function') tr.setElevation(elev);
+    }
+    if (typeof map._update === 'function') map._update();
+    else map.triggerRepaint();
+}
+
+function startGradeTerrainEaseAfterRender(targetExag, durationMs = 450) {
+    gradeTerrainEaseTarget = targetExag;
+    if (gradeTerrainWaitingForRender || gradeTerrainEaseRaf) return;
+    if (!map || !map.terrain || typeof map.terrain.exaggeration !== 'number') return;
+
+    gradeTerrainWaitingForRender = true;
+    let renderedFrames = 0;
+    const waitStart = performance.now();
+    gradeTerrainRenderHandler = () => {
+        if (!map || !map.terrain) {
+            cancelGradeTerrainEase();
+            return;
+        }
+        renderedFrames++;
+        const demReady = typeof map.isSourceLoaded === 'function' ? map.isSourceLoaded('terrain-source') : true;
+        if (renderedFrames < 2 || (!demReady && (performance.now() - waitStart) < 250)) return;
+        map.off('render', gradeTerrainRenderHandler);
+        gradeTerrainRenderHandler = null;
+        gradeTerrainWaitingForRender = false;
+
+        const startExag = map.terrain.exaggeration;
+        const startTime = performance.now();
+        const step = (now) => {
+            if (!map || !map.terrain) {
+                gradeTerrainEaseRaf = null;
+                return;
+            }
+            const p = Math.min(1, (now - startTime) / durationMs);
+            const eased = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+            const cur = startExag + (gradeTerrainEaseTarget - startExag) * eased;
+            map.terrain.exaggeration = cur;
+            if (map.terrain.options) map.terrain.options.exaggeration = cur;
+            syncGradeTerrainTransformAndUpdate();
+            if (p < 1) {
+                gradeTerrainEaseRaf = requestAnimationFrame(step);
+            } else {
+                gradeTerrainEaseRaf = null;
+            }
+        };
+        gradeTerrainEaseRaf = requestAnimationFrame(step);
+    };
+    map.on('render', gradeTerrainRenderHandler);
+    map.triggerRepaint();
+}
+
 function sync3DTerrainFromPitch(forceUpdate = false) {
     if (!map || !map.getSource('terrain-source')) return;
     const exInput = document.getElementById('terrain-exaggeration');
     let exVal = parseFloat(exInput?.value);
     if (isNaN(exVal)) exVal = 1.7;
 
-    const shouldEnable = map.getPitch() > 5;
-    const hasTerrain = Boolean(map.getTerrain());
-    if (shouldEnable && (!hasTerrain || forceUpdate)) {
-        map.setTerrain({ source: 'terrain-source', exaggeration: exVal });
-    } else if (!shouldEnable && hasTerrain) {
+    const minPitchRaw = parseFloat(localStorage.getItem('debug_pitch_min') ?? '2');
+    const minPitch = (!isNaN(minPitchRaw) && minPitchRaw >= 0) ? minPitchRaw : 2;
+    const pitch = map.getPitch();
+    const shouldEnable = pitch > minPitch;
+    const curTerrain = map.getTerrain();
+    const hasTerrain = Boolean(curTerrain);
+
+    if (shouldEnable) {
+        const rampedExag = getGradeRampedExaggeration(exVal);
+        if (!hasTerrain) {
+            cancelGradeTerrainEase();
+            map.setTerrain({ source: 'terrain-source', exaggeration: 0 });
+            startGradeTerrainEaseAfterRender(rampedExag, 450);
+        } else if (gradeTerrainWaitingForRender || gradeTerrainEaseRaf) {
+            gradeTerrainEaseTarget = rampedExag;
+        } else if (forceUpdate || Math.abs((curTerrain.exaggeration ?? 0) - rampedExag) > 0.005) {
+            if (map.terrain && typeof map.terrain.exaggeration === 'number') {
+                map.terrain.exaggeration = rampedExag;
+                if (map.terrain.options) map.terrain.options.exaggeration = rampedExag;
+                syncGradeTerrainTransformAndUpdate();
+            } else {
+                map.setTerrain({ source: 'terrain-source', exaggeration: rampedExag });
+            }
+        }
+    } else if (hasTerrain) {
+        cancelGradeTerrainEase();
+        if (map.transform && typeof map.transform.recalculateZoomAndCenter === 'function' && map.transform.elevation) {
+            map.transform.recalculateZoomAndCenter(null);
+        }
+        if (map._requestedCameraState && typeof map._requestedCameraState.recalculateZoomAndCenter === 'function' && map._requestedCameraState.elevation) {
+            map._requestedCameraState.recalculateZoomAndCenter(null);
+        }
         map.setTerrain(null);
+        if (typeof map._update === 'function') map._update();
     }
 }
 
@@ -965,10 +1155,10 @@ function updateUserLocationPin() {
                 userLocationMarker.setLngLat(lngLat);
             }
         };
-        navigator.geolocation.getCurrentPosition(handlePos, () => {}, { enableHighAccuracy: false, maximumAge: 30000, timeout: 5000 });
+        navigator.geolocation.getCurrentPosition(handlePos, () => { }, { enableHighAccuracy: false, maximumAge: 30000, timeout: 5000 });
         userLocationWatchId = navigator.geolocation.watchPosition(
             handlePos,
-            () => {},
+            () => { },
             { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }
         );
     }

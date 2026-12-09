@@ -1,0 +1,24 @@
+{
+  "name": "bike-route-planner-android",
+  "version": "1.0.0",
+  "description": "A professional, high-performance web application for planning, customizing, and analyzing bike routes.",
+  "scripts": {
+    "build": "node build-www.js",
+    "build:apk": "npm run cap:sync && cd android && ./gradlew assembleDebug",
+    "cap:sync": "npm run build && npx cap sync android",
+    "cap:open": "npx cap open android",
+    "install:phone": "npm run build:apk && adb install -r android/app/build/outputs/apk/debug/app-debug.apk",
+    "install:phone:usb": "npm run build:apk && adb -s ZA222YFM3G install -r android/app/build/outputs/apk/debug/app-debug.apk",
+    "install:waydroid": "npm run build:apk && adb -s 192.168.240.112:5555 install -r android/app/build/outputs/apk/debug/app-debug.apk"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/app": "^7.1.2",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor/geolocation": "^7.0.0",
+    "@capacitor/preferences": "^7.0.0",
+    "@capacitor/share": "^7.0.4"
+  }
+}
